@@ -1,4 +1,4 @@
-import { Directive, ElementRef, HostListener, AfterViewInit, Renderer2, Input, OnInit, Output, EventEmitter } from '@angular/core';
+import { Directive, ElementRef, HostListener, AfterViewInit, Renderer2, Input, OnInit, OnDestroy, Output, EventEmitter } from '@angular/core';
 
 /**
  * # Angular Directive: `accessibleMenu`
@@ -79,7 +79,7 @@ import { Directive, ElementRef, HostListener, AfterViewInit, Renderer2, Input, O
  *    ```
  *
  * ### 2. Advanced Two-Level Search
- * Enable search functionality using an input field:
+ * Enable search functionality using an input field: Menu-wise and item-wise search using the same input field. Example: Searching "Italian" shows all items under the "Italian" menu and any matching items like "Italian Dressing" or "Italian Soda" across other menus.
  * ```html
  * <input type="text" role="menuitem" data-use-search="true" placeholder="Search...">
  * ```
@@ -231,7 +231,7 @@ import { Directive, ElementRef, HostListener, AfterViewInit, Renderer2, Input, O
   selector: '[accessibleMenu]',
   exportAs: 'accessibleMenu',
 })
-export class AccessibleMenuDirective implements OnInit, AfterViewInit {
+export class AccessibleMenuDirective implements OnInit, AfterViewInit, OnDestroy {
 
   //#region Inputs and outputs
   // EventEmitter to emit the click event of the menu opening buton
@@ -267,6 +267,7 @@ export class AccessibleMenuDirective implements OnInit, AfterViewInit {
   resetRequiredMenuItems: boolean = false;
 
   private _defaultMenuItemId?: string;
+  private unlistenFns: (() => void)[] = [];
   @Input() set defaultMenuItemId(value: string) {
     this._defaultMenuItemId = value;
     if (this.menuItems.length > 0) {
@@ -308,26 +309,45 @@ export class AccessibleMenuDirective implements OnInit, AfterViewInit {
       this.enableFocusablity();
       this.enableTwoLevelSearch();
       this.enableNumpad();
-      this.renderer.listen(this.el.nativeElement.nextElementSibling, 'keydown', (event: KeyboardEvent) => {
-        this.handleKeyboardNavigation(event, true);
-      });
+      if (this.el.nativeElement.nextElementSibling) {
+        this.unlistenFns.push(
+          this.renderer.listen(this.el.nativeElement.nextElementSibling, 'keydown', (event: KeyboardEvent) => {
+            this.handleKeyboardNavigation(event, true);
+          })
+        );
+      }    
     } catch (error) {
       console.warn('AccessibleMenuDirective AfterView Initialization Error:', error);
     }
   }
+  ngOnDestroy() {
+    clearTimeout(this.searchTimeout);
+    this.unlistenFns.forEach((unlisten) => unlisten());
+    this.unlistenFns = [];
 
+    if (this.alwaysOpenItems.length > 0) {
+      const owned = new Set(this.alwaysOpenItems.map(([item]) => item));
+      AccessibleMenuDirective.allAlwaysOpenItems =
+        AccessibleMenuDirective.allAlwaysOpenItems.filter(
+          ([item, btn]) => !owned.has(item) && btn !== this.el.nativeElement
+        );
+      this.alwaysOpenItems = [];
+    }
+  }
   get menuState(): string { return this.state; }
 
   // Setup shortcut key listener
   private setupShortcutKeyListener() {
     if (this.shortcutKey) {
-      this.renderer.listen('document', 'keydown', (event) => {
-        if (this.shouldIgnoreKeypress(event)) return;
-        if (this.isShortcutKeyPressed(event)) {
-          this.el.nativeElement.click();
-          event.preventDefault();
-        }
-      });
+      this.unlistenFns.push(
+        this.renderer.listen('document', 'keydown', (event) => {
+          if (this.shouldIgnoreKeypress(event)) return;
+          if (this.isShortcutKeyPressed(event)) {
+            this.el.nativeElement.click();
+            event.preventDefault();
+          }
+        })
+      );    
     }
   }
 
@@ -391,14 +411,16 @@ export class AccessibleMenuDirective implements OnInit, AfterViewInit {
       const menuItemElement = menuItem as HTMLElement;
       if (menuItemElement.tabIndex === -1) {
         this.renderer.setAttribute(menuItemElement, 'tabindex', '0');
-        this.renderer.listen(menuItemElement, 'click', () => {
-          if (!this.closeMenuUponSelection) {
-            menuItemElement.focus();
-            setTimeout(() => {
-              if (document.activeElement !== menuItemElement) menuItemElement.focus();
-            }, 100);
-          }
-        });
+        this.unlistenFns.push(
+          this.renderer.listen(menuItemElement, 'click', () => {
+            if (!this.closeMenuUponSelection) {
+              menuItemElement.focus();
+              setTimeout(() => {
+                if (document.activeElement !== menuItemElement) menuItemElement.focus();
+              }, 100);
+            }
+          })
+        );      
       }
     }
   }
@@ -427,9 +449,11 @@ export class AccessibleMenuDirective implements OnInit, AfterViewInit {
           if (buttonType) {
             const label = buttonType === 'number' ? button.textContent : buttonType;
             if (label) this.renderer.setAttribute(button, 'aria-label', label);
-            this.renderer.listen(button, 'click', () => {
-              this.numpadSearch(label);
-            });
+            this.unlistenFns.push(
+              this.renderer.listen(button, 'click', () => {
+                this.numpadSearch(label);
+              })
+            );          
           }
         });
       }
@@ -539,8 +563,12 @@ export class AccessibleMenuDirective implements OnInit, AfterViewInit {
     if (!activeElement || !this.inputTypesToIgnoreKeypress.includes(activeElement.type)) return false;
 
     if (this.useSearch && !this.navKeysToExitInputElement.includes(event.key)) {
-      //if use inbuilt search & not navkeys not include key to exit it
+      //if use inbuilt search & navkeys not include key to exit it
       setTimeout(() => this.refreshMenuItems(), 50); // Delay the search to allow the input to update its value after key press
+      return true;
+    }
+    if (!this.navKeysToExitInputElement.includes(event.key)) {
+      //if not use inbuilt search but use for general input & navkeys to exit input element is not pressed
       return true;
     }
     return false;
@@ -796,12 +824,11 @@ export class AccessibleMenuDirective implements OnInit, AfterViewInit {
   }
 
   private isMenuItemVisibleAndNative(item: HTMLElement): boolean {
-    const styles = window.getComputedStyle(item);
-    const isMenuitemOfThisMenu = item.closest('[role="menu"]') === this.el.nativeElement.nextElementSibling;
+    if (item.hasAttribute('disabled')) return false;
+    if (item.closest('[role="menu"]') !== this.el.nativeElement.nextElementSibling) return false;
 
-    return isMenuitemOfThisMenu &&
-      !item.hasAttribute('disabled') &&
-      styles.display !== 'none' &&
+    const styles = window.getComputedStyle(item);
+    return styles.display !== 'none' &&
       styles.visibility !== 'hidden' &&
       styles.opacity !== '0';
   }
@@ -930,15 +957,17 @@ export class AccessibleMenuDirective implements OnInit, AfterViewInit {
 
   private focusInitialMenuItem() {
     let index = 0;
+    let defaultIndex=-1
     //then if use defaultMenuElement then set index to defaultMenuElement index
-    if (this.defaultMenuItemId && document.getElementById(this.defaultMenuItemId))
+    if (this.defaultMenuItemId && document.getElementById(this.defaultMenuItemId)){
       index = this.menuItems.indexOf(document.getElementById(this.defaultMenuItemId) as HTMLElement)
-
+      defaultIndex=index
+    }
     //if rememberLastMenuitem is enabled then set to lastMenuitemIndex which also get updated with defaultMenuItemId
     if (this.rememberLastMenuitem && this.lastMenuitemIndex != 0) index = Number(this.lastMenuitemIndex)
 
     //if menuitem is of text or search field then set next menuitem
-    if (this.menuItems[index] instanceof HTMLInputElement &&
+    if (defaultIndex != index && this.menuItems[index] instanceof HTMLInputElement && 
       this.inputTypesToIgnoreKeypress.includes((this.menuItems[index] as HTMLInputElement).type)) {
       this.focusNextItem(index)
     } else {
@@ -948,7 +977,7 @@ export class AccessibleMenuDirective implements OnInit, AfterViewInit {
 
   private openSubmenus() {
     this.menuItems.forEach((item) => {
-      if (item.style.display = 'none') item.style.display = ''
+      if (item.style.display === 'none') item.style.display = ''
       if (item.getAttribute('data-keep-submenu-open') === 'true') {
         if (item.getAttribute('aria-expanded') === 'false') { item.click() } else {
           item.click(); setTimeout(() => {
@@ -996,21 +1025,28 @@ export class AccessibleMenuDirective implements OnInit, AfterViewInit {
   }
 
   private resetAndFilterAllMenuItemsForSearchText(value: any) {
-    this.menuItems = Array.from(
+    const allItems = Array.from(
       this.el.nativeElement.nextElementSibling.querySelectorAll(
         '[role^="menuitem"],[role="forsearchDisabled"],[role="searchitem"]'
       )
-    ).map((menuItem) => {
-      this.renderer.setAttribute(menuItem, 'role', 'forsearchDisabled');
-      if (menuItem !== this.searchElement) (menuItem as HTMLElement).style.display = 'none'
-      return menuItem
-    }).filter((item) => {
-      if (item === this.searchElement) return true//keep search box visible too
-      //get all menuitem that matches with search value
-      return (item as HTMLElement).innerText.toLowerCase().includes(value) && !(item as HTMLElement).hasAttribute('disabled');
-    }) as HTMLElement[];
-  }
+    ) as HTMLElement[];
 
+    // Pass 1 (read-only): evaluate matches before mutating roles or display styles
+    const matchedItems = allItems.filter((item) => {
+      if (item === this.searchElement) return true; // keep search box visible too
+      return !item.hasAttribute('disabled') && item.innerText.toLowerCase().includes(value);
+    });
+
+    // Pass 2 (write-only): disable roles and hide non-search items
+    allItems.forEach((menuItem) => {
+      this.renderer.setAttribute(menuItem, 'role', 'forsearchDisabled');
+      if (menuItem !== this.searchElement && menuItem.style.display !== 'none') {
+        menuItem.style.display = 'none';
+      }
+    });
+
+    this.menuItems = matchedItems;
+  }
   private isSubmenu(menuItem: HTMLElement): boolean {
     return menuItem.getAttribute('aria-haspopup') === 'menu';
   }

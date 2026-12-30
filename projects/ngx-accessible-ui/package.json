@@ -1,8 +1,8 @@
 {
   "name": "ngx-accessible-ui",
-  "version": "1.0.14",
+  "version": "1.0.15",
   "description": "A set of Angular directives for accessible navigation and menus",
-  "author": "Shakee Kadri",
+  "author": "Shakeel Kadri",
   "license": "MIT",
   "peerDependencies": {
     "@angular/core": ">=9.0.0",

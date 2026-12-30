@@ -127,6 +127,8 @@ export class AccessibleNavigationDirective implements AfterViewInit, OnDestroy {
   private static navigationMap: { page: number; section: number; element: HTMLElement; nativeElement: HTMLElement }[] = [];
   private static isOnClickListenerOnDocument: boolean = false;
   private static lastNavigatedSectionInEveryPage: { [key: number]: { lastSection: number; lastElement: HTMLElement } } = {};
+  private static activeInstances: AccessibleNavigationDirective[] = [];
+  private static documentClickListener: (() => void) | null = null;
 
   // Input properties for customization
   @Input() navMap: { page: number | null; section: number | null } = { page: null, section: null };
@@ -156,18 +158,59 @@ export class AccessibleNavigationDirective implements AfterViewInit, OnDestroy {
   mutationObserverAvailable = 'MutationObserver' in window;
   private intersectionObserver!: IntersectionObserver;
   private mutationObserver!: MutationObserver;
+  private pendingRefreshFrame: number | null = null;
+  private fallbackIntervalId: ReturnType<typeof setInterval> | null = null;
+  private hostFocusListener: (() => void) | null = null;
 
   constructor(private el: ElementRef, private renderer: Renderer2) { }
 
   ngAfterViewInit(): void {
+    this.renderer.setAttribute(this.el.nativeElement, 'data-accessible-nav-host', '');
     if (this.navMap.section == 1) this.initializeIntersectionObserver();
     this.initializeMutationObserver();
     this.initializeNavigation();
   }
 
+  private isOwnedByNestedChild(node: Node | null): boolean {
+    if (!node) return false;
+    const element = node instanceof Element ? node : node.parentElement;
+    if (!element) return false;
+    const owner = element.closest('[data-accessible-nav-host]');
+    return owner !== null && owner !== this.el.nativeElement;
+  }
+
   ngOnDestroy() {
     this.cleanupIntersectionObserver();
     this.cleanupMutationObserver();
+
+    if (this.fallbackIntervalId !== null) {
+      clearInterval(this.fallbackIntervalId);
+      this.fallbackIntervalId = null;
+    }
+
+    if (this.hostFocusListener) {
+      this.el.nativeElement.removeEventListener('focus', this.hostFocusListener);
+      this.hostFocusListener = null;
+    }
+
+    AccessibleNavigationDirective.navigationMap =
+      AccessibleNavigationDirective.navigationMap.filter(
+        (item) => item.nativeElement !== this.el.nativeElement
+      );
+
+    AccessibleNavigationDirective.activeInstances =
+      AccessibleNavigationDirective.activeInstances.filter((instance) => instance !== this);
+
+    if (
+      AccessibleNavigationDirective.activeInstances.length === 0 &&
+      AccessibleNavigationDirective.documentClickListener
+    ) {
+      document.removeEventListener('click', AccessibleNavigationDirective.documentClickListener);
+      AccessibleNavigationDirective.documentClickListener = null;
+      AccessibleNavigationDirective.isOnClickListenerOnDocument = false;
+    }
+
+    this.navigationItems = [];
   }
 
   // Helper methods
@@ -195,8 +238,18 @@ export class AccessibleNavigationDirective implements AfterViewInit, OnDestroy {
    */
   private initializeMutationObserver() {
     if (this.mutationObserverAvailable) {
-      this.mutationObserver = new MutationObserver(() => {
-        this.refreshNavigationItems();
+      this.mutationObserver = new MutationObserver((mutations: MutationRecord[]) => {
+        const hasOwnMutation = mutations.some(
+          (mutation) => !this.isOwnedByNestedChild(mutation.target)
+        );
+        if (!hasOwnMutation) return;
+
+        if (this.pendingRefreshFrame === null) {
+          this.pendingRefreshFrame = requestAnimationFrame(() => {
+            this.pendingRefreshFrame = null;
+            this.refreshNavigationItems();
+          });
+        }
       });
       this.mutationObserver.observe(this.el.nativeElement, {
         childList: true,
@@ -210,7 +263,7 @@ export class AccessibleNavigationDirective implements AfterViewInit, OnDestroy {
    */
   private fallbackVisibilityCheck() {
     let changed = false;
-    setInterval(() => {
+    this.fallbackIntervalId = setInterval(() => {
       if (this.isElementVisible(this.el.nativeElement)) {
         if (!changed) {
           changed = true;
@@ -237,6 +290,10 @@ export class AccessibleNavigationDirective implements AfterViewInit, OnDestroy {
    * Clean up MutationObserver on directive destruction.
    */
   private cleanupMutationObserver() {
+    if (this.pendingRefreshFrame !== null) {
+      cancelAnimationFrame(this.pendingRefreshFrame);
+      this.pendingRefreshFrame = null;
+    }
     if (this.mutationObserver) {
       this.mutationObserver.disconnect();
     }
@@ -258,16 +315,22 @@ export class AccessibleNavigationDirective implements AfterViewInit, OnDestroy {
       this.navigationItems = [this.el.nativeElement];
     }
     this.initializeNavigationMap();
+
+    AccessibleNavigationDirective.activeInstances.push(this);
     if (!AccessibleNavigationDirective.isOnClickListenerOnDocument) {
       AccessibleNavigationDirective.isOnClickListenerOnDocument = true;
-      document.addEventListener('click', () => {
+      AccessibleNavigationDirective.documentClickListener = () => {
         setTimeout(() => {
-          this.fixFocus();
+          const liveInstance = AccessibleNavigationDirective.activeInstances[0];
+          if (liveInstance) liveInstance.fixFocus();
         }, 100);
-      })
+      };
+      document.addEventListener('click', AccessibleNavigationDirective.documentClickListener);
     }
-    //add event listerner for focus on native element to refreshnavigationItems and focus on first element
-    this.el.nativeElement.addEventListener('focus', () => this.handleFocus());
+
+    // Add removable focus listener on native element to refresh navigationItems and focus on first element
+    this.hostFocusListener = () => this.handleFocus();
+    this.el.nativeElement.addEventListener('focus', this.hostFocusListener);
   }
 
   /**
@@ -300,7 +363,8 @@ export class AccessibleNavigationDirective implements AfterViewInit, OnDestroy {
    * Get focus item for navigation in section
    */
   private getFocusItemInSection(): HTMLElement | null {
-    let focusItem = document.getElementById(this.defaultNavItemId || '');
+    let focusItem = null
+    if (this.defaultNavItemId) focusItem = document.getElementById(this.defaultNavItemId);
     if (focusItem && this.isElementVisible(focusItem)) return focusItem
     else focusItem = this.getFirstVisibleElementInViewport();
     if (focusItem) return focusItem;
@@ -312,6 +376,7 @@ export class AccessibleNavigationDirective implements AfterViewInit, OnDestroy {
    */
   private fixFocus() {
     if (document.activeElement === document.body) {
+      if (AccessibleNavigationDirective.navigationMap.length === 0) return;
       let lastIndex = AccessibleNavigationDirective.navigationMap.length - 1
       let lastPage = AccessibleNavigationDirective.navigationMap[lastIndex].page;
       let lstNavSectInEvPage = AccessibleNavigationDirective.lastNavigatedSectionInEveryPage
@@ -372,6 +437,7 @@ export class AccessibleNavigationDirective implements AfterViewInit, OnDestroy {
    */
   @HostListener('keydown', ['$event'])
   handleKeyboardNavigation(event: KeyboardEvent) {
+    if (this.isOwnedByNestedChild(event.target as Node | null)) return;
     if (!this.mutationObserverAvailable || this.alwaysRefreshNavItems) this.refreshNavigationItems();
     if (!this.navigationItems || this.navigationItems.length === 0) return;
     //if keypress is in search field then return
@@ -568,15 +634,32 @@ export class AccessibleNavigationDirective implements AfterViewInit, OnDestroy {
    */
   private refreshNavigationItems() {
     try {
-      this.navigationItems = Array.from(this.el.nativeElement.querySelectorAll('[data-item="navigationitem"]') as NodeListOf<HTMLElement>);
-      this.navigationItems = this.navigationItems.filter((navigationItem) => {
-        //set tabindex if not focusable element
-        if (navigationItem.tabIndex === -1 || !navigationItem.matches('a[href]')) {
-          this.renderer.setAttribute(navigationItem, 'tabindex', '0');
+      const allItems = Array.from(
+        this.el.nativeElement.querySelectorAll('[data-item="navigationitem"]') as NodeListOf<HTMLElement>
+      );
+      const visibleItems: HTMLElement[] = [];
+      const needsTabIndex: HTMLElement[] = [];
+
+      // Pass 1 (read-only): check visibility and collect items needing tabindex before any DOM writes
+      for (const navigationItem of allItems) {
+        if (this.isOwnedByNestedChild(navigationItem)) continue;
+        if (
+          (navigationItem.tabIndex === -1 || !navigationItem.matches('a[href]')) &&
+          navigationItem.getAttribute('tabindex') !== '0'
+        ) {
+          needsTabIndex.push(navigationItem);
         }
-        // Filter out disabled or hidden items
-        return !navigationItem.hasAttribute('disabled') && this.isElementVisible(navigationItem);
-      });
+        if (!navigationItem.hasAttribute('disabled') && this.isElementVisible(navigationItem)) {
+          visibleItems.push(navigationItem);
+        }
+      }
+
+      // Pass 2 (write-only): batch tabindex writes once after all layout reads finish
+      for (const navigationItem of needsTabIndex) {
+        this.renderer.setAttribute(navigationItem, 'tabindex', '0');
+      }
+
+      this.navigationItems = visibleItems;
     } catch (error) {
       console.error('Error in refreshNavigationItems', error);
     }
